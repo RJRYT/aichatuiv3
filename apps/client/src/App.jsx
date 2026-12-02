@@ -172,6 +172,7 @@ const DEFAULT_PREFERENCES = {
 const PLUGIN_CATALOG = [
   { id: 'execute_python', name: 'Python sandbox', description: 'execute code in an isolated environment', configurable: true },
   { id: 'execute_node', name: 'Node.js sandbox', description: 'run npm, node and build commands', configurable: true },
+  { id: 'execute_terminal', name: 'Terminal', description: 'run Bash commands in an isolated terminal', configurable: true },
   { id: 'web_search', name: 'Web search', description: 'search the live web', configurable: true },
   { id: 'generate_image', name: 'Image generation', description: 'generate images', configurable: true },
 ];
@@ -218,13 +219,17 @@ async function request(path, options = {}) {
     },
   });
   if (!response.ok) {
-    let data = {};
+    let message = '';
     try {
-      data = await response.json();
-    } catch {
-      data.error = await response.text();
-    }
-    const error = new Error(data.error || `Request failed (${response.status})`);
+      const body = await response.text();
+      try {
+        const data = JSON.parse(body);
+        message = typeof data.error === 'string' ? data.error : '';
+      } catch {
+        message = body.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 500);
+      }
+    } catch {}
+    const error = new Error(message || `Request failed (${response.status})`);
     error.status = response.status;
     throw error;
   }
@@ -598,18 +603,19 @@ function toolUsageIcon(name) {
 }
 function artifactPreviewKind(file) {
   const mime = String(file?.mimeType || '').toLowerCase();
-  if (mime.startsWith('image/') && mime !== 'image/svg+xml') return 'image';
-  if (mime === 'application/pdf') return 'pdf';
-  if (
-    mime.startsWith('text/') ||
-    ['application/json', 'application/xml', 'application/javascript'].includes(mime)
-  )
+  const name = String(file?.name || '').toLowerCase();
+  if (mime.startsWith('image/') || /\.(avif|bmp|gif|heic|heif|ico|jpe?g|png|svg|tif?f|webp)$/i.test(name)) return 'image';
+  if (mime === 'application/pdf' || name.endsWith('.pdf')) return 'pdf';
+  if (mime === 'text/html' || name.endsWith('.html') || name.endsWith('.htm')) return 'html';
+  if (mime === 'text/markdown' || /\.md(own)?$/i.test(name)) return 'markdown';
+  if (mime.startsWith('text/') || ['application/json', 'application/xml', 'application/javascript', 'text/javascript'].includes(mime))
     return 'text';
   return 'none';
 }
 async function fetchArtifactBlob(file) {
-  const artifactPath =
-    file.downloadUrl || `/api/interpreter/artifacts/${encodeURIComponent(file.id)}`;
+  const artifactPath = file.downloadUrl
+    ? file.downloadUrl
+    : `/api/interpreter/artifacts/${encodeURIComponent(file.id)}?inline=1`;
   const response = await fetch(api(artifactPath), {
     credentials: 'include',
     cache: 'no-store',
@@ -648,6 +654,15 @@ async function downloadArtifact(file) {
   anchor.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }
+function secureHtmlPreview(source) {
+  const policy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'">`;
+  const html = String(source || '');
+  if (/<head\b[^>]*>/i.test(html))
+    return html.replace(/<head\b[^>]*>/i, (head) => `${head}${policy}`);
+  if (/<html\b[^>]*>/i.test(html))
+    return html.replace(/<html\b[^>]*>/i, (tag) => `${tag}<head>${policy}</head>`);
+  return `<!doctype html><html><head>${policy}</head><body>${html}</body></html>`;
+}
 function ArtifactPreview({ file, expanded = false }) {
   const [state, setState] = useState({
     loading: true,
@@ -666,13 +681,13 @@ function ArtifactPreview({ file, expanded = false }) {
     }
     fetchArtifactBlob(file)
       .then(async (blob) => {
-        if (kind === 'text') {
+        if (kind === 'text' || kind === 'markdown' || kind === 'html') {
           const text = await blob.text();
           if (!cancelled)
             setState({
               loading: false,
               error: '',
-              text: text.slice(0, 12000),
+              text: text.slice(0, kind === 'html' ? 100000 : 12000),
               url: '',
             });
         } else {
@@ -717,8 +732,18 @@ function ArtifactPreview({ file, expanded = false }) {
   if (kind === 'image')
     return (
       <div className={`artifact-preview-image ${expanded ? 'expanded' : ''}`}>
-        <img src={state.url} alt={file.name} />
+        <img src={state.url} alt={file.name} onError={() => setState((current) => ({ ...current, error: 'This image format is not supported by this browser. Download the original file.' }))} />
       </div>
+    );
+  if (kind === 'html')
+    return (
+      <iframe
+        className={`artifact-preview-pdf ${expanded ? 'expanded' : ''}`}
+        srcDoc={secureHtmlPreview(state.text)}
+        title={`HTML preview of ${file.name}`}
+        sandbox="allow-scripts"
+        referrerPolicy="no-referrer"
+      />
     );
   if (kind === 'pdf')
     return (
@@ -727,6 +752,12 @@ function ArtifactPreview({ file, expanded = false }) {
         src={state.url}
         title={`Preview of ${file.name}`}
       />
+    );
+  if (kind === 'markdown')
+    return (
+      <div className={`artifact-preview-markdown ${expanded ? 'expanded' : ''}`}>
+        <ReactMarkdown remarkPlugins={[remarkGfm]}>{state.text}</ReactMarkdown>
+      </div>
     );
   return (
     <pre className={`artifact-preview-text ${expanded ? 'expanded' : ''}`}>
@@ -804,6 +835,14 @@ function toolUsageSentence(event = {}) {
   const running = event.status === 'running';
   let sentence = '';
   switch (event.name) {
+    case 'execute_terminal': {
+      const command = String(args.command || '').replace(/\s+/g, ' ').trim();
+      sentence = `${running ? 'Running' : 'Ran'} a terminal command${command ? `: ${quote(command, 100)}` : ''}.`;
+      if (Array.isArray(result.artifacts) && result.artifacts.length)
+        sentence += ` Saved ${result.artifacts.length} generated file${result.artifacts.length === 1 ? '' : 's'}.`;
+      if (result.status) sentence += ` ${result.status}.`;
+      break;
+    }
     case 'execute_python': {
       const target = args.task_title || context || 'the requested step';
       sentence = `${running ? 'Running' : 'Ran'} Python for ${quote(target, 110)}.`;
@@ -855,10 +894,12 @@ function toolUsageSentence(event = {}) {
     }
     case 'fetch_public_url': {
       const url = args.url || args.uri || result.url;
-      const bytes = typeof result.content === 'string' ? result.content.length : 0;
+      const bytes = typeof result.content === 'string' ? result.content.length : Number(result.contentLength || 0);
       sentence = url
-        ? `${running ? 'Fetching' : 'Fetched'} ${quote(url, 180)}${bytes ? ` and received ${bytes.toLocaleString()} characters` : ''}.`
-        : `${running ? 'Fetching' : 'Fetched'} a public webpage.`;
+        ? `${running ? 'Fetching' : result.savedToLibrary ? 'Downloaded' : 'Fetched'} ${quote(url, 150)}${bytes ? ` · ${formatBytes(bytes)}` : ''}.`
+        : `${running ? 'Fetching' : 'Fetched'} a public resource.`;
+      if (result.savedToLibrary && Array.isArray(result.artifacts) && result.artifacts.length)
+        sentence += ` Saved ${result.artifacts[0].name} to your File Library.`;
       break;
     }
     case 'generate_image':
@@ -3376,6 +3417,69 @@ export default function App() {
     }
   };
 
+
+  // A suspended tab can miss SSE events or list changes while the browser
+  // throttles its network tasks. Reconcile lightweight server state on resume,
+  // focus, or network restoration without reloading the document.
+  const resumeSyncRef = useRef({ running: false, lastAt: 0 });
+  useEffect(() => {
+    if (!auth.user) return undefined;
+    let disposed = false;
+    const sync = async (force = false) => {
+      if (document.visibilityState === 'hidden' || resumeSyncRef.current.running) return;
+      if (!force && Date.now() - resumeSyncRef.current.lastAt < 2500) return;
+      resumeSyncRef.current.running = true;
+      resumeSyncRef.current.lastAt = Date.now();
+      try {
+        const listResponse = await request('/api/chats');
+        const listData = await listResponse.json();
+        if (disposed) return;
+        if (Array.isArray(listData.chats)) setChats(listData.chats);
+        const selectedId = activeIdRef.current;
+        if (!selectedId) return;
+        const detailResponse = await request(`/api/chats/${encodeURIComponent(selectedId)}?branchId=${encodeURIComponent(activeBranchId || 'main')}`);
+        const detail = await detailResponse.json();
+        if (disposed || activeIdRef.current !== selectedId || !detail.chat) return;
+        const localGeneration = generationControllersRef.current.has(selectedId);
+        if (!localGeneration) {
+          setMessages(Array.isArray(detail.chat.messages) ? detail.chat.messages : []);
+          setBranches(detail.chat.branches || []);
+          setActiveBranchId(detail.chat.activeBranchId || 'main');
+        }
+        // If generation continued while this tab was suspended, discover its
+        // persisted session and let the existing recovery stream replay missed events.
+        if (!localGeneration) {
+          const activeResponse = await request(`/api/chat/stream/active?chatId=${encodeURIComponent(selectedId)}`);
+          const activeData = await activeResponse.json();
+          if (!disposed && activeData.active && activeData.generation?.generationId) {
+            setPendingRecovery({
+              chatId: selectedId,
+              generationId: activeData.generation.generationId,
+              startedAt: Date.parse(activeData.generation.startedAt) || Date.now(),
+              assistantMessageId: (detail.chat.messages || []).findLast?.((item) => item.role === 'assistant' && item.isStreaming)?.id || '',
+              checkpoint: activeData.checkpoint || null,
+            });
+          }
+        }
+      } catch {
+        // Keep the currently rendered conversation usable during brief outages.
+      } finally {
+        resumeSyncRef.current.running = false;
+      }
+    };
+    const onVisible = () => { if (document.visibilityState === 'visible') void sync(true); };
+    const onOnline = () => void sync(true);
+    const onFocus = () => void sync(false);
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      disposed = true;
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [auth.user?._id, activeBranchId]);
 
   useEffect(() => {
     if (!chatsLoaded || !pendingRecovery || recoveryStartedRef.current.has(pendingRecovery.chatId)) return;

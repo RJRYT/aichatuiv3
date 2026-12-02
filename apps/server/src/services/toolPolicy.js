@@ -1,6 +1,7 @@
 const USER_CONFIGURABLE_TOOLS = new Set([
   'execute_python',
   'execute_node',
+  'execute_terminal',
   'web_search',
   'generate_image',
 ]);

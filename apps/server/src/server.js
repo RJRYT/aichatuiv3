@@ -119,9 +119,11 @@ app.use((error, _req, res, _next) => {
         : String(error),
   });
   if (res.headersSent) return res.end();
-  res
-    .status(Number(error.status) || (error.message?.includes('CORS') ? 403 : 500))
-    .json({ error: error.message || 'Internal server error.' });
+  const status = Number(error.status) || (error.message?.includes('CORS') ? 403 : 500);
+  const publicMessage = status >= 500
+    ? 'The server could not complete this request. Please try again.'
+    : String(error.message || 'The request could not be completed.').slice(0, 500);
+  res.status(status).json({ error: publicMessage });
 });
 if (
   process.env.NODE_ENV === 'production' &&

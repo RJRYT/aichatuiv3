@@ -119,17 +119,13 @@ router.get('/artifacts/:id', async (req, res, next) => {
     if (!artifact) {
       return res.status(404).json({ error: 'Artifact not found.' });
     }
-    const previewable = [
-      'text/plain',
-      'text/csv',
-      'text/markdown',
-      'application/json',
-      'application/pdf',
-      'image/png',
-      'image/jpeg',
-      'image/gif',
-      'image/webp',
-    ].includes(artifact.mimeType);
+    const previewable =
+      String(artifact.mimeType || '').startsWith('image/') ||
+      [
+        'text/plain', 'text/csv', 'text/markdown', 'text/html', 'text/css',
+        'text/javascript', 'application/javascript', 'application/json',
+        'application/xml', 'application/pdf',
+      ].includes(artifact.mimeType);
     const inline = req.query.inline === '1' && previewable;
     if (!Buffer.isBuffer(artifact.data) || artifact.data.byteLength !== Number(artifact.size)) {
       return res
@@ -145,7 +141,7 @@ router.get('/artifacts/:id', async (req, res, next) => {
       'Content-Disposition',
       `${inline ? 'inline' : 'attachment'}; filename="${artifact.name}"`
     );
-    if (inline) res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    if (inline) res.setHeader('Content-Security-Policy', "default-src 'none'; img-src data: blob: https:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'; sandbox allow-scripts");
     return res.send(artifact.data);
   } catch (error) {
     next(error);

@@ -1,6 +1,8 @@
 import { Parser } from 'expr-eval';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import http from 'node:http';
+import https from 'node:https';
 import { Share } from '../models/Share.js';
 import { User } from '../models/User.js';
 import { decryptUserIntegrations } from './integrations/crypto.js';
@@ -9,7 +11,7 @@ export { isPluginEnabled, isToolUserConfigurable } from './toolPolicy.js';
 import logger from '../utils/logger.js';
 import { createTaskPlan, updatePlannedTask } from './agentPlanning.js';
 import { getLatestAgentCheckpoint } from './agents/checkpointManager.js';
-import { listArtifacts, getArtifact } from './interpreter/artifactStore.js';
+import { listArtifacts, getArtifact, storeArtifact, guessMimeType } from './interpreter/artifactStore.js';
 import { listOwnerUploadMetadata, getOwnerUpload } from './interpreter/uploadStore.js';
 import { getChat, searchChatContexts } from './chatStore.js';
 import { generateImageArtifact, getImageGenerationStatus } from './imageGeneration.js';
@@ -101,6 +103,21 @@ const tools = [
         required: ['command', 'args'],
       },
     },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'execute_terminal',
+      description: 'Run Bash or POSIX shell commands in the same isolated, per-conversation terminal workspace used by Node.js tools. Use for shell workflows, file inspection, git, build commands, package scripts, and system utilities. Commands run inside a disposable isolated sandbox, never on the API host. Do not use sudo, access secrets, or attempt sandbox escapes. Outputs and generated workspace files are collected like Node.js execution.',
+      parameters: {
+        type: 'object',
+        properties: {
+          command: { type: 'string', minLength: 1, maxLength: 12000, description: 'Shell command or script to execute.' },
+          timeout_ms: { type: 'integer', minimum: 10000, maximum: 300000 }
+        },
+        required: ['command']
+      }
+    }
   },
   {
     type: 'function',
@@ -314,8 +331,20 @@ const tools = [
     function: {
       name: 'fetch_public_url',
       description:
-        'Fetch and extract text from a public HTTPS webpage or documentation URL. Do not access private network addresses.',
-      parameters: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] },
+        'Make a bounded HTTP request to a public HTTP(S) URL. Supports GET, POST, and OPTIONS; HTML, text, JSON, XML, images, PDFs, archives, and other binary content. Use GET to inspect or download public resources, POST for public APIs/forms, and OPTIONS to inspect allowed methods. Never target private/internal hosts, send credentials, or include secrets. Binary responses are saved to the File Library for signed-in accounts when possible; otherwise they are returned as bounded base64 data.',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', maxLength: 2048 },
+          method: { type: 'string', enum: ['GET', 'POST', 'OPTIONS'] },
+          headers: { type: 'object', description: 'Optional safe request headers. Authorization, Cookie, Host, and hop-by-hop headers are not accepted.' },
+          body: { type: 'string', maxLength: 65536, description: 'Optional UTF-8 request body, primarily for POST.' },
+          response_format: { type: 'string', enum: ['auto', 'text', 'base64'] },
+          max_bytes: { type: 'integer', minimum: 1024, maximum: 4194304 },
+          save_to_library: { type: 'boolean', description: 'Save the downloaded response as a File Library artifact when the caller is signed in.' }
+        },
+        required: ['url']
+      },
     },
   },
 ];
@@ -329,7 +358,9 @@ function isPrivateAddress(address) {
       parts[0] === 127 ||
       parts[0] === 0 ||
       parts[0] >= 224 ||
-      (parts[0] === 192 && parts[1] === 0 && parts[2] === 0) ||
+      (parts[0] === 192 && (parts[1] === 0 || parts[1] === 88 || parts[1] === 168)) ||
+      (parts[0] === 198 && (parts[1] === 18 || parts[1] === 19 || parts[1] === 51)) ||
+      (parts[0] === 203 && parts[1] === 0 && parts[2] === 113) ||
       (parts[0] === 169 && parts[1] === 254) ||
       (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
       (parts[0] === 192 && parts[1] === 168) ||
@@ -342,6 +373,8 @@ function isPrivateAddress(address) {
       value === '::1' ||
       value.startsWith('fc') ||
       value.startsWith('fd') ||
+      value.startsWith('ff') ||
+      value.startsWith('2001:db8:') ||
       /^fe[89ab]/.test(value)
     )
       return true;
@@ -351,16 +384,60 @@ function isPrivateAddress(address) {
 }
 async function safeUrl(raw) {
   const url = new URL(raw);
-  if (url.protocol !== 'https:' || url.username || url.password)
-    throw new Error('Only public HTTPS URLs are allowed.');
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password)
+    throw new Error('Only public HTTP or HTTPS URLs are allowed.');
+  const hostname = url.hostname.startsWith('[') && url.hostname.endsWith(']')
+    ? url.hostname.slice(1, -1)
+    : url.hostname;
   let addresses;
-  if (isIP(url.hostname)) addresses = [{ address: url.hostname }];
-  else addresses = await lookup(url.hostname, { all: true, verbatim: true });
+  if (isIP(hostname)) addresses = [{ address: hostname, family: isIP(hostname) }];
+  else addresses = await lookup(hostname, { all: true, verbatim: true });
   if (!addresses.length || addresses.some((item) => isPrivateAddress(item.address)))
-    throw new Error(
-      'The URL resolves to a private or non-public network address and cannot be fetched.'
-    );
-  return url;
+    throw new Error('The URL resolves to a private or non-public network address and cannot be fetched.');
+  // Pin the request to the validated DNS answer to prevent a second lookup
+  // from resolving the same hostname to a private address (DNS rebinding).
+  return { url, address: addresses[0] };
+}
+
+function requestPublicUrl(url, address, { method, headers, body, signal, maxBytes }) {
+  return new Promise((resolve, reject) => {
+    const transport = url.protocol === 'https:' ? https : http;
+    const pinnedLookup = (_hostname, options, callback) => {
+      if (options?.all) callback(null, [{ address: address.address, family: address.family || isIP(address.address) }]);
+      else callback(null, address.address, address.family || isIP(address.address));
+    };
+    const request = transport.request(url, {
+      method,
+      headers,
+      lookup: pinnedLookup,
+      signal,
+      timeout: 30000,
+      ...(url.protocol === 'https:' ? { rejectUnauthorized: true } : {}),
+    }, (response) => {
+      const chunks = [];
+      let receivedBytes = 0;
+      response.on('data', (chunk) => {
+        receivedBytes += chunk.length;
+        if (receivedBytes > maxBytes) {
+          request.destroy(new Error(`Response exceeds the ${maxBytes}-byte download limit.`));
+          return;
+        }
+        chunks.push(Buffer.from(chunk));
+      });
+      response.on('end', () => resolve({
+        status: response.statusCode || 0,
+        statusText: response.statusMessage || '',
+        headers: response.headers,
+        bytes: Buffer.concat(chunks, receivedBytes),
+      }));
+      response.on('aborted', () => reject(new Error('The public URL response was interrupted.')));
+      response.on('error', reject);
+    });
+    request.setTimeout(30000, () => request.destroy(new Error('The public URL request timed out.')));
+    request.on('error', reject);
+    if (body) request.write(body);
+    request.end();
+  });
 }
 async function tavilySearch(args) {
   if (!args._apiKey && !process.env.TAVILY_API_KEY)
@@ -377,7 +454,7 @@ async function tavilySearch(args) {
       include_answer: false,
       include_raw_content: false,
     }),
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(30000),
   });
   const data = await response.json();
   if (!response.ok) throw new Error(data.detail || `The web-search service returned HTTP ${response.status}`);
@@ -535,6 +612,30 @@ async function executeTool(name, args, user, options = {}) {
       });
     } finally { release(); }
   }
+  if (name === 'execute_terminal') {
+    if (options.integrations?.errors?.vercel) throw new Error('Execution credentials could not be accessed. Re-enter the saved credentials in Personal Integrations.');
+    if (!user?._id || String(user._id).startsWith('guest:')) throw new Error('A signed-in user is required for terminal execution.');
+    if (!options.chatId || !(await getChat(userId, String(options.chatId)))) throw new Error('A valid conversation is required for terminal execution.');
+    if (!process.env.VERCEL_NODE_SANDBOX_IMAGE) throw new Error('Terminal execution is not configured. Contact the administrator to enable the isolated runtime.');
+    if (!options.integrations?.vercel?.token && !getInterpreterStatus().configured) throw new Error('Terminal execution is not configured. Enable the isolated execution capability.');
+    const command = String(args.command || '').trim();
+    if (!command || command.length > 12000) throw new Error('Enter a terminal command under 12,000 characters.');
+    const workspaceFiles = await getWorkspaceSnapshot(userId, String(options.chatId));
+    const release = acquireExecution(userId);
+    try {
+      return await executeNodeInSandbox({
+        command: 'bash',
+        args: ['-lc', command],
+        timeoutMs: args.timeout_ms,
+        userId,
+        chatId: String(options.chatId),
+        signal: options.signal,
+        workspaceFiles,
+        sandboxCredentials: options.integrations?.vercel,
+        runtimeKey: 'terminal',
+      });
+    } finally { release(); }
+  }
   if (name === 'save_memory') {
     if (!user?._id || String(user._id).startsWith('guest:')) {
       log.warn('Save memory denied: not signed in', { userId });
@@ -669,21 +770,119 @@ async function executeTool(name, args, user, options = {}) {
     };
   }
   if (name === 'fetch_public_url') {
-    const url = await safeUrl(String(args.url || ''));
-    const response = await fetch(url, {
-      headers: {
-        'User-Agent': 'Nemi/1.0',
-        Accept: 'text/html,text/plain,application/json',
-      },
-      redirect: 'error',
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!response.ok) throw new Error(`URL returned HTTP ${response.status}`);
-    const type = response.headers.get('content-type') || '';
-    if (!/text\//i.test(type) && !/json/i.test(type))
-      throw new Error('Only text, HTML and JSON responses can be fetched.');
-    const content = (await response.text()).slice(0, 30000);
-    return { url: url.toString(), contentType: type, content };
+    const validated = await safeUrl(String(args.url || ''));
+    const method = String(args.method || 'GET').toUpperCase();
+    if (!['GET', 'POST', 'OPTIONS'].includes(method))
+      throw new Error('Supported HTTP methods are GET, POST, and OPTIONS.');
+    if (method === 'POST' && validated.url.protocol !== 'https:')
+      throw new Error('POST requests require HTTPS to protect request data.');
+    if (method !== 'POST' && args.body)
+      throw new Error('A request body is only supported with POST.');
+    if (args.body && Buffer.byteLength(String(args.body), 'utf8') > 65536)
+      throw new Error('The POST request body exceeds the 64 KB limit.');
+    const suppliedHeaders = args.headers && typeof args.headers === 'object' && !Array.isArray(args.headers) ? Object.entries(args.headers) : [];
+    if (suppliedHeaders.length > 12) throw new Error('A maximum of 12 request headers is allowed.');
+    const safeHeaders = {};
+    const blockedHeaders = new Set(['authorization', 'cookie', 'host', 'connection', 'content-length', 'transfer-encoding', 'proxy-authorization', 'proxy-connection', 'keep-alive', 'te', 'trailer', 'upgrade', 'origin', 'referer']);
+    for (const [key, value] of suppliedHeaders) {
+      if (!/^[a-z0-9-]{1,64}$/i.test(key) || blockedHeaders.has(key.toLowerCase()))
+        throw new Error(`Request header "${key}" is not allowed.`);
+      if (typeof value !== 'string' || value.length > 2048)
+        throw new Error(`Request header "${key}" must be a string under 2 KB.`);
+      safeHeaders[key] = value;
+    }
+    safeHeaders['User-Agent'] = 'Nemi/1.0';
+    safeHeaders.Accept ||= '*/*';
+    safeHeaders['Accept-Encoding'] = 'identity';
+    if (args.body) safeHeaders['Content-Type'] ||= 'text/plain; charset=utf-8';
+    const maxBytes = Math.max(1024, Math.min(4 * 1024 * 1024, Number(args.max_bytes) || 2 * 1024 * 1024));
+    const requestSignal = options.signal
+      ? AbortSignal.any([options.signal, AbortSignal.timeout(30000)])
+      : AbortSignal.timeout(30000);
+    let requestUrl = validated.url;
+    let requestAddress = validated.address;
+    let requestMethod = method;
+    let response;
+    for (let redirectCount = 0; redirectCount <= 3; redirectCount++) {
+      response = await requestPublicUrl(requestUrl, requestAddress, {
+        method: requestMethod,
+        headers: safeHeaders,
+        body: requestMethod === 'POST' && args.body ? String(args.body) : '',
+        signal: requestSignal,
+        maxBytes,
+      });
+      const getHeader = (key) => {
+        const value = response.headers[key.toLowerCase()];
+        return Array.isArray(value) ? value.join(', ') : String(value || '');
+      };
+      if (![301, 302, 303, 307, 308].includes(response.status)) break;
+      const location = getHeader('location');
+      if (!location) throw new Error(`URL returned redirect HTTP ${response.status} without a destination.`);
+      const redirected = await safeUrl(new URL(location, requestUrl).toString());
+      if (redirected.url.origin !== requestUrl.origin)
+        throw new Error('Cross-origin redirects are blocked for public URL requests.');
+      if (redirectCount === 3) throw new Error('The URL exceeded the 3-redirect limit.');
+      if (response.status === 303 || ((response.status === 301 || response.status === 302) && requestMethod === 'POST')) {
+        requestMethod = 'GET';
+        delete safeHeaders['Content-Type'];
+      }
+      requestUrl = redirected.url;
+      requestAddress = redirected.address;
+    }
+    const getHeader = (key) => {
+      const value = response.headers[key.toLowerCase()];
+      return Array.isArray(value) ? value.join(', ') : String(value || '');
+    };
+    const contentType = getHeader('content-type') || 'application/octet-stream';
+    const bytes = response.bytes;
+    const textual = /^(text\/|application\/(json|xml|javascript|x-javascript|sql|graphql))/i.test(contentType)
+      || /\+(json|xml)$/i.test(contentType);
+    const responseFormat = args.response_format || 'auto';
+    const base = {
+      url: requestUrl.toString(),
+      status: response.status,
+      ok: response.status >= 200 && response.status < 300,
+      contentType,
+      contentLength: bytes.byteLength,
+      headers: Object.fromEntries(['content-disposition', 'etag', 'last-modified', 'cache-control', 'accept-ranges', 'allow'].map((key) => [key, getHeader(key)]).filter(([, value]) => value)),
+    };
+    if (!base.ok) return { ...base, error: `HTTP ${response.status} ${response.statusText}` };
+    if (!bytes.byteLength) return { ...base, content: '' };
+    const contentDisposition = getHeader('content-disposition');
+    const shouldSave = Boolean(args.save_to_library) || (responseFormat === 'auto' && (!textual || /attachment/i.test(contentDisposition)));
+    if (shouldSave && user?._id && !String(user._id).startsWith('guest:')) {
+      let filename = '';
+      const encodedName = contentDisposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+      const plainName = contentDisposition.match(/filename\s*=\s*['"]?([^;'"]+)/i)?.[1];
+      try { filename = decodeURIComponent(encodedName || plainName || ''); } catch { filename = plainName || ''; }
+      if (!filename) {
+        const segments = requestUrl.pathname.split('/').filter(Boolean);
+        try { filename = decodeURIComponent(segments.at(-1) || 'download'); } catch { filename = 'download'; }
+      }
+      filename = String(filename).split(/[\\\\/]/).pop().replace(/[^a-zA-Z0-9._ -]/g, '_').replace(/^\.+/, '').slice(0, 120);
+      const responseMime = contentType.split(';')[0].trim().toLowerCase();
+      const extension = ({
+        'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp',
+        'image/svg+xml': '.svg', 'image/avif': '.avif', 'image/bmp': '.bmp',
+        'image/tiff': '.tiff', 'application/pdf': '.pdf', 'application/zip': '.zip',
+        'text/csv': '.csv', 'text/markdown': '.md', 'text/html': '.html',
+      })[responseMime] || '.bin';
+      if (!filename || filename === 'download') filename = `download${extension}`;
+      if (!/\.[a-z0-9]{1,10}$/i.test(filename)) filename += extension;
+      const artifact = await storeArtifact({
+        ownerId: String(user._id),
+        chatId: String(options.chatId || ''),
+        name: filename,
+        content: bytes,
+        mimeType: responseMime === 'application/octet-stream' ? guessMimeType(filename) : responseMime,
+      });
+      return { ...base, downloaded: true, savedToLibrary: true, artifacts: [artifact] };
+    }
+    if (responseFormat === 'text' || (responseFormat === 'auto' && textual)) {
+      const content = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+      return { ...base, content: content.slice(0, 30000), truncated: content.length > 30000 };
+    }
+    return { ...base, encoding: 'base64', contentBase64: bytes.toString('base64'), truncated: false };
   }
   throw new Error(`Unknown tool: ${name}`);
 }
@@ -691,7 +890,7 @@ export function getToolDefinitions(user) {
   const enabled = (pluginId) => isPluginEnabled(user, pluginId);
   const personalVercel = decryptUserIntegrations(user).vercel || {};
   const vercelReady = Boolean((personalVercel.token && personalVercel.teamId && personalVercel.projectId) || getInterpreterStatus().configured);
-  const builtins = tools.filter((tool) => enabled(tool.function.name) && (tool.function.name !== 'execute_node' || Boolean(process.env.VERCEL_NODE_SANDBOX_IMAGE && vercelReady)));
+  const builtins = tools.filter((tool) => enabled(tool.function.name) && (!['execute_node', 'execute_terminal'].includes(tool.function.name) || Boolean(process.env.VERCEL_NODE_SANDBOX_IMAGE && vercelReady)));
   return builtins;
 }
 
@@ -700,6 +899,7 @@ export function getPluginCatalog() {
   return [
     { id: 'execute_python', name: 'Python sandbox', description: 'Run Python in an isolated execution environment.', icon: 'Code2', configurable: true, defaultEnabled: true, configured: getInterpreterStatus().configured },
     { id: 'execute_node', name: 'Node.js sandbox', description: 'Run Node.js commands in an isolated execution environment.', icon: 'Terminal', configurable: true, defaultEnabled: true, configured: nodeConfigured },
+    { id: 'execute_terminal', name: 'Terminal', description: 'Run Bash commands in an isolated execution environment.', icon: 'Terminal', configurable: true, defaultEnabled: true, configured: nodeConfigured },
     { id: 'web_search', name: 'Web search', description: 'Search the public web for current information.', icon: 'Globe', configurable: true, defaultEnabled: true, configured: Boolean(process.env.TAVILY_API_KEY) },
     { id: 'generate_image', name: 'Image generation', description: 'Generate original images.', icon: 'Image', configurable: true, defaultEnabled: true, configured: Boolean(process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_API_TOKEN) },
   ];

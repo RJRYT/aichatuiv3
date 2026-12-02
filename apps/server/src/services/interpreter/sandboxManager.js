@@ -9,6 +9,7 @@ import { createWorkspaceFile, deleteWorkspaceFile } from '../workspace/workspace
 const log = logger.child({ component: 'vercel-sandbox' });
 const active = new Map();
 const sandboxLocks = new Map();
+const pythonEnvironmentCache = new Map();
 let shuttingDown = false;
 const WORKSPACE_NAME = 'nemotron-workspace';
 const INPUT_MANIFEST_NAME = '.nemotron-inputs.json';
@@ -135,12 +136,12 @@ function networkPolicy(config) {
   return { allow: ['*'], subnets: { deny: PRIVATE_SUBNETS } };
 }
 
-async function getSandbox({ userId, chatId, executionId, signal, runtime = 'python', sandboxCredentials = {} }) {
+async function getSandbox({ userId, chatId, executionId, signal, runtime = 'python', runtimeKey = runtime, sandboxCredentials = {} }) {
   const sandboxEnv = { ...process.env, ...(sandboxCredentials?.token ? { VERCEL_TOKEN: sandboxCredentials.token } : {}), ...(sandboxCredentials?.teamId ? { VERCEL_TEAM_ID: sandboxCredentials.teamId } : {}), ...(sandboxCredentials?.projectId ? { VERCEL_PROJECT_ID: sandboxCredentials.projectId } : {}) };
   const config = getVercelSandboxConfig(sandboxEnv);
   if (runtime === 'node') {
     const nodeImage = String(process.env.VERCEL_NODE_SANDBOX_IMAGE || '').trim();
-    if (!nodeImage) throw Object.assign(new Error('Node.js sandbox is not configured. Set VERCEL_NODE_SANDBOX_IMAGE to an approved isolated Node.js sandbox image.'), { status: 503 });
+    if (!nodeImage) throw Object.assign(new Error('The isolated Node.js/terminal sandbox image is not configured.'), { status: 503 });
     config.image = nodeImage;
   }
   if (!config.configured) {
@@ -152,7 +153,7 @@ async function getSandbox({ userId, chatId, executionId, signal, runtime = 'pyth
     );
   }
   const { Sandbox } = await import('@vercel/sandbox');
-  const name = sandboxNameFor(userId, chatId, executionId, runtime);
+  const name = sandboxNameFor(userId, chatId, executionId, runtimeKey);
   const options = {
     name,
     ...authOptions(config),
@@ -681,8 +682,9 @@ async function readCommandOutput(command, stream) {
   }
 }
 
-async function ensurePythonEnvironment(sandbox, workspacePath, signal) {
+async function ensurePythonEnvironment(sandbox, workspacePath, signal, sandboxName = '') {
   const pythonPath = path.posix.join(workspacePath, '.venv', 'bin', 'python');
+  if (sandboxName && Date.now() - Number(pythonEnvironmentCache.get(sandboxName) || 0) < 10 * 60_000) return pythonPath;
   const checkCode = `import os,sys; sys.exit(0 if os.path.isfile(${JSON.stringify(pythonPath)}) else 1)`;
   const check = await sandbox.runCommand({
     cmd: 'python3',
@@ -691,7 +693,7 @@ async function ensurePythonEnvironment(sandbox, workspacePath, signal) {
     timeoutMs: 5_000,
     signal,
   });
-  if (check.exitCode === 0) return pythonPath;
+  if (check.exitCode === 0) { if (sandboxName) pythonEnvironmentCache.set(sandboxName, Date.now()); return pythonPath; }
   const created = await sandbox.runCommand({
     cmd: 'python3',
     args: ['-m', 'venv', path.posix.join(workspacePath, '.venv')],
@@ -705,6 +707,7 @@ async function ensurePythonEnvironment(sandbox, workspacePath, signal) {
       `Could not initialize the conversation Python environment: ${details || `exit code ${created.exitCode}`}`
     );
   }
+  if (sandboxName) pythonEnvironmentCache.set(sandboxName, Date.now());
   return pythonPath;
 }
 
@@ -712,15 +715,21 @@ async function installMissingPythonDependencies({
   sandbox,
   pythonPath,
   scriptPath,
+  sourceCode,
   workspacePath,
   timeoutMs,
   signal,
 }) {
+  // Most short scripts use only the standard library. Inspect the already
+  // available source string rather than launching another sandbox process.
+  if (!/^\s*(?:from|import)\s+/m.test(String(sourceCode || ''))) {
+    return { installedPackages: [], unmappedImports: [] };
+  }
   const scan = await sandbox.runCommand({
     cmd: pythonPath,
     args: ['-c', PYTHON_DEPENDENCY_SCANNER, scriptPath, JSON.stringify(PYTHON_IMPORT_PACKAGES)],
     cwd: workspacePath,
-    timeoutMs: 15_000,
+    timeoutMs: 8_000,
     signal,
   });
   const scanStdout = await readCommandOutput(scan, 'stdout');
@@ -732,8 +741,11 @@ async function installMissingPythonDependencies({
     );
   }
   const index = JSON.parse(marker.slice(DEPENDENCY_INDEX_PREFIX.length));
+  // A syntax error is a Python runtime concern, not a dependency-policy
+  // failure. Let CPython return its native traceback instead of rejecting the
+  // model-generated source in this preflight phase.
   if (index.error)
-    throw new Error(`Python source could not be checked for dependencies: ${index.error}`);
+    return { installedPackages: [], unmappedImports: [] };
   const packages = Array.isArray(index.packages)
     ? index.packages.filter(
         (value) =>
@@ -894,7 +906,7 @@ export async function executeWithVercelSandbox({
         if (sourceWrites.length) await sandbox.writeFiles(sourceWrites, { signal: controller.signal });
         const sourceManifest = Object.fromEntries(sourceFiles.filter((file) => file.sha256).map((file) => [file.path, file.sha256]));
         await sandbox.writeFiles([{ path: path.posix.join(workspacePath, '.nemotron-artifacts.json'), content: Buffer.from(JSON.stringify(sourceManifest), 'utf8'), mode: 0o600 }], { signal: controller.signal });
-        const pythonPath = await ensurePythonEnvironment(sandbox, workspacePath, controller.signal);
+        const pythonPath = await ensurePythonEnvironment(sandbox, workspacePath, controller.signal, sandboxName);
         const scriptPath = `/tmp/nemotron-${id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80)}.py`;
         await sandbox.writeFiles(
           [{ path: scriptPath, content: Buffer.from(code, 'utf8'), mode: 0o600 }],
@@ -909,6 +921,7 @@ export async function executeWithVercelSandbox({
           sandbox,
           pythonPath,
           scriptPath,
+          sourceCode: code,
           workspacePath,
           timeoutMs: runtimeConfig.packageInstallTimeoutMs || DEFAULT_PACKAGE_INSTALL_TIMEOUT_MS,
           signal: controller.signal,
@@ -1054,10 +1067,10 @@ export async function executeWithVercelSandbox({
   };
 }
 
-export async function executeNodeInSandbox({ command = 'node', args = [], userId, chatId = '', executionId = randomUUID(), signal, timeoutMs = 120000, workspaceFiles = [], sandboxCredentials = {} }) {
-  if (shuttingDown) throw Object.assign(new Error('Node.js execution is unavailable while the server is shutting down.'), { status: 503 });
-  if (!['node', 'npm', 'npx'].includes(command)) throw new Error('Node runtime command must be node, npm, or npx.');
-  if (!Array.isArray(args) || args.length > 64 || args.some((item) => typeof item !== 'string' || item.length > 1000)) throw new Error('Node runtime arguments are invalid.');
+export async function executeNodeInSandbox({ command = 'node', args = [], userId, chatId = '', executionId = randomUUID(), signal, timeoutMs = 120000, workspaceFiles = [], sandboxCredentials = {}, runtimeKey = 'node' }) {
+  if (shuttingDown) throw Object.assign(new Error('Isolated execution is unavailable while the server is shutting down.'), { status: 503 });
+  if (!['node', 'npm', 'npx', 'bash', 'sh'].includes(command)) throw new Error('Runtime command must be node, npm, npx, bash, or sh.');
+  if (!Array.isArray(args) || args.length > 64 || args.some((item) => typeof item !== 'string' || item.length > (command === 'bash' || command === 'sh' ? 12000 : 1000))) throw new Error('Runtime arguments are invalid.');
   const sandboxEnv = { ...process.env, ...(sandboxCredentials?.token ? { VERCEL_TOKEN: sandboxCredentials.token } : {}), ...(sandboxCredentials?.teamId ? { VERCEL_TEAM_ID: sandboxCredentials.teamId } : {}), ...(sandboxCredentials?.projectId ? { VERCEL_PROJECT_ID: sandboxCredentials.projectId } : {}) };
   const config = getVercelSandboxConfig(sandboxEnv);
   if (!config.configured) throw Object.assign(new Error('The isolated execution service is not configured.'), { status: 503 });
@@ -1067,7 +1080,7 @@ export async function executeNodeInSandbox({ command = 'node', args = [], userId
   const jobKey = `${uid}:${id}`;
   if (active.has(jobKey)) throw new Error('This execution ID is already active.');
   const controller = new AbortController();
-  const job = { userId: uid, sandboxName: sandboxNameFor(uid, chatId, id, 'node'), controller, cancelled: false, command: null };
+  const job = { userId: uid, sandboxName: sandboxNameFor(uid, chatId, id, runtimeKey), controller, cancelled: false, command: null };
   const abortFromCaller = () => { job.cancelled = true; controller.abort(abortError(signal)); };
   signal?.addEventListener('abort', abortFromCaller, { once: true });
   if (signal?.aborted) abortFromCaller();
@@ -1081,13 +1094,13 @@ export async function executeNodeInSandbox({ command = 'node', args = [], userId
   let status = 'failed', stdout = '', stderr = '', exitCode = null;
   try {
     await withSandboxLock(job.sandboxName, async () => {
-      const created = await getSandbox({ userId: uid, chatId: String(chatId || ''), executionId: id, signal: controller.signal, runtime: 'node', sandboxCredentials });
+      const created = await getSandbox({ userId: uid, chatId: String(chatId || ''), executionId: id, signal: controller.signal, runtime: 'node', runtimeKey, sandboxCredentials });
       sandbox = created.sandbox;
       workspacePath = path.posix.join(sandbox.cwd || '/vercel/sandbox', WORKSPACE_NAME);
       await ensureSandboxDirectory(sandbox, workspacePath, controller.signal);
       // Keep dependency caches, but replace source files with the durable workspace snapshot.
       const cleanup = await sandbox.runCommand({ cmd: 'find', args: ['.', '-mindepth', '1', '-maxdepth', '1', '!', '-name', 'node_modules', '!', '-name', '.npm', '-exec', 'rm', '-rf', '--', '{}', '+'], cwd: workspacePath, timeoutMs: 10000, signal: controller.signal });
-      if (cleanup.exitCode !== 0) throw new Error(`Could not prepare a clean Node.js workspace: ${await readCommandOutput(cleanup, 'stderr')}`);
+      if (cleanup.exitCode !== 0) throw new Error(`Could not prepare a clean execution workspace: ${await readCommandOutput(cleanup, 'stderr')}`);
       const files = validateWorkspaceSnapshot(workspaceFiles);
       const writes = [];
       for (const file of files) {
@@ -1128,7 +1141,7 @@ export async function executeNodeInSandbox({ command = 'node', args = [], userId
     signal?.removeEventListener('abort', abortFromCaller);
     active.delete(jobKey);
   }
-  return { executionId: id, runtime: 'node', status, stdout, stderr, exitCode: status === 'completed' ? 0 : exitCode, durationMs: Date.now() - startedAt, artifacts, fileWarnings, provider: 'vercel-sandbox', sandbox: { persistentWorkspace: Boolean(chatId), imageConfigured: true } };
+  return { executionId: id, runtime: runtimeKey, status, stdout, stderr, exitCode: status === 'completed' ? 0 : exitCode, durationMs: Date.now() - startedAt, artifacts, fileWarnings, provider: 'vercel-sandbox', sandbox: { persistentWorkspace: Boolean(chatId), imageConfigured: true } };
 }
 
 export function executeInSandbox(args) {
@@ -1147,7 +1160,8 @@ export async function deleteSandboxForChat(userId, chatId) {
   const config = getVercelSandboxConfig();
   if (!config.configured || !chatId) return false;
   let deleted = false;
-  for (const runtime of ['python', 'node']) {
+  for (const runtime of ['python', 'node', 'terminal']) {
+    if (runtime === 'python') pythonEnvironmentCache.delete(sandboxNameFor(String(userId), String(chatId), '', runtime));
     const name = sandboxNameFor(String(userId), String(chatId), '', runtime);
     for (const job of active.values()) if (job.sandboxName === name) { job.cancelled = true; job.controller.abort(); }
     try {
@@ -1169,7 +1183,7 @@ export function getInterpreterStatus() {
   const config = getVercelSandboxConfig();
   return {
     provider: 'vercel-sandbox',
-    runtime: 'Vercel Firecracker microVM · CPython 3.14',
+    runtime: 'Isolated microVM · CPython 3.14, Node.js, and Bash',
     configured: config.configured,
     authMode: config.authMode,
     ready: config.configured,

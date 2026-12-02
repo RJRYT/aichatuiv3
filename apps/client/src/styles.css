@@ -4876,3 +4876,20 @@ body[data-theme] {
 .chat-meta-dialog .secondary-button { background:var(--panel2); color:var(--text); border:1px solid var(--border); }
 .chat-meta-dialog .primary-button.danger-text { background:color-mix(in srgb, var(--red) 14%, var(--panel)); color:var(--red); border-color:color-mix(in srgb, var(--red) 45%, var(--border)); }
 @media (max-width:560px) { .chat-meta-dialog { padding:16px; } .chat-meta-dialog .meta-row { align-items:flex-start; flex-direction:column; gap:8px; } .chat-meta-dialog .meta-row input:not([type="checkbox"]) { width:100%; } }
+
+
+.artifact-preview-markdown {
+  max-height: 320px;
+  overflow: auto;
+  padding: 14px 16px;
+  border-top: 1px solid var(--border, rgba(127,127,127,.18));
+  color: var(--text, inherit);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.artifact-preview-markdown.expanded { max-height: min(70vh, 900px); }
+.artifact-preview-markdown > :first-child { margin-top: 0; }
+.artifact-preview-markdown > :last-child { margin-bottom: 0; }
+.artifact-preview-markdown pre { overflow: auto; padding: 12px; border-radius: 8px; background: var(--surface-2, rgba(127,127,127,.1)); }
+.artifact-preview-markdown img { max-width: 100%; height: auto; }
+.artifact-preview-markdown table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }

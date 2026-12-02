@@ -56,14 +56,14 @@ test('usage retention is stored separately from chats and merged with legacy cha
   assert.doesNotMatch(chats, /UsageRecord\.delete/);
 });
 
-test('custom endpoint tools are removed and only four optional tool switches remain', async () => {
+test('custom endpoint tools are removed and supported optional tool switches remain', async () => {
   const account = await read('../src/routes/account.js');
   const tools = await read('../src/services/tools.js');
   const policy = await read('../src/services/toolPolicy.js');
   assert.doesNotMatch(account, /plugins\/custom-tools/);
   assert.doesNotMatch(tools, /getCustomToolDefinitions|runCustomTool|custom_/);
-  for (const id of ['execute_python', 'execute_node', 'web_search', 'generate_image']) assert.ok(policy.includes(`'${id}'`));
-  assert.equal((policy.match(/^  '/gm) || []).length, 4);
+  for (const id of ['execute_python', 'execute_node', 'execute_terminal', 'web_search', 'generate_image']) assert.ok(policy.includes(`'${id}'`));
+  assert.equal((policy.match(/^  '/gm) || []).length, 5);
 });
 
 test('the completion duration is displayed beside the model badge', async () => {
@@ -177,4 +177,29 @@ test('progress and stop controls are scoped to the selected conversation', async
   assert.match(client, /setProgressForChat\(chat\.\_id/);
   assert.match(client, /const visibleLiveProgress = activeId \? \(liveProgressByChat\[activeId\]/);
   assert.match(client, /generationControllersRef\.current\.get\(activeIdRef\.current\)/);
+});
+
+
+test('terminal, binary public fetch, preview formats, Python fast path, and resume sync are wired', async () => {
+  const tools = await read('../src/services/tools.js');
+  const policy = await read('../src/services/toolPolicy.js');
+  const sandbox = await read('../src/services/interpreter/sandboxManager.js');
+  const route = await read('../src/routes/interpreter.js');
+  const client = await read('../../client/src/App.jsx');
+  assert.match(tools, /name: 'execute_terminal'/);
+  assert.match(tools, /name: 'fetch_public_url'[\s\S]*?GET', 'POST', 'OPTIONS/);
+  assert.match(tools, /contentBase64/);
+  assert.match(tools, /storeArtifact\(/);
+  assert.match(tools, /save_to_library/);
+  assert.match(policy, /'execute_terminal'/);
+  assert.match(tools, /command: 'bash'/);
+  assert.match(sandbox, /sourceCode/);
+  assert.match(sandbox, /pythonEnvironmentCache/);
+  assert.match(tools, /runtimeKey: 'terminal'/);
+  assert.match(route, /text\/html/);
+  assert.match(route, /startsWith\('image\/'\)/);
+  assert.match(client, /secureHtmlPreview/);
+  assert.match(client, /ReactMarkdown remarkPlugins/);
+  assert.match(client, /visibilitychange/);
+  assert.match(client, /window\.addEventListener\('online'/);
 });
